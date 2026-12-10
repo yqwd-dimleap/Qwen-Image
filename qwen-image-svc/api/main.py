@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import secrets
+import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -80,6 +82,60 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="qwen-image-svc", lifespan=lifespan)
 
+logger = logging.getLogger("qwen_image_svc")
+
+# 探针接口会被定时调用，不逐条记访问日志，但仍分配 request_id。
+_QUIET_PATHS = frozenset({"/healthz", "/readyz", "/metrics"})
+
+
+def _request_id(request: Request) -> str:
+    existing = getattr(request.state, "request_id", None)
+    if existing:
+        return existing
+    request_id = secrets.token_hex(16)
+    request.state.request_id = request_id
+    return request_id
+
+
+@app.middleware("http")
+async def _request_log(request: Request, call_next):
+    request_id = _request_id(request)
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        # 未捕获异常由最外层 ServerErrorMiddleware 处理，响应不会再经过这里，
+        # 所以在这里直接生成 500 响应，才能带上 X-Request-Id。
+        duration_ms = (time.perf_counter() - started) * 1000
+        logger.error(
+            "request_id=%s method=%s path=%s status=500 duration_ms=%.1f",
+            request_id,
+            request.method,
+            request.url.path,
+            duration_ms,
+            exc_info=exc,
+        )
+        if _is_dashscope(request):
+            response = _dashscope_error(request, 500, "InternalError", "internal error")
+        else:
+            body = ErrorBody(message="internal error", type="internal_error", code="500")
+            response = JSONResponse(body.model_dump(), status_code=500)
+        response.headers["X-Request-Id"] = request_id
+        return response
+    duration_ms = (time.perf_counter() - started) * 1000
+    response.headers["X-Request-Id"] = request_id
+    if request.url.path not in _QUIET_PATHS:
+        log = logger.error if response.status_code >= 500 else logger.info
+        log(
+            "request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
+            request_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration_ms,
+        )
+    return response
+
 
 def require_token(authorization: Optional[str] = Header(default=None)) -> None:
     scheme, _, token = (authorization or "").partition(" ")
@@ -91,11 +147,13 @@ def _is_dashscope(request: Request) -> bool:
     return request.url.path == DASHSCOPE_PATH
 
 
-def _dashscope_error(status: int, code: str, message: str) -> JSONResponse:
+def _dashscope_error(
+    request: Request, status: int, code: str, message: str
+) -> JSONResponse:
     body = DashScopeError(
         code=code,
         message=message,
-        request_id=secrets.token_hex(16),
+        request_id=_request_id(request),
     )
     return JSONResponse(body.model_dump(), status_code=status)
 
@@ -113,11 +171,20 @@ def _dashscope_error_code(status: int) -> str:
 
 @app.exception_handler(ServiceError)
 async def _service_error(request: Request, exc: ServiceError) -> JSONResponse:
+    log = logger.error if exc.status >= 500 else logger.warning
+    log(
+        "request_id=%s service error status=%s type=%s message=%s",
+        _request_id(request),
+        exc.status,
+        getattr(exc, "type", ""),
+        exc.message,
+    )
     headers = {}
     if exc.retry_after:
         headers["Retry-After"] = str(exc.retry_after)
     if _is_dashscope(request):
         response = _dashscope_error(
+            request,
             exc.status,
             _dashscope_error_code(exc.status),
             exc.message,
@@ -129,9 +196,18 @@ async def _service_error(request: Request, exc: ServiceError) -> JSONResponse:
 
 
 @app.exception_handler(RequestValidationError)
-async def _validation_error(request: Request, _: RequestValidationError) -> JSONResponse:
+async def _validation_error(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    logger.info(
+        "request_id=%s validation failed: %s",
+        _request_id(request),
+        exc.errors(),
+    )
     if _is_dashscope(request):
-        return _dashscope_error(400, "InvalidParameter", "request validation failed")
+        return _dashscope_error(
+            request, 400, "InvalidParameter", "request validation failed"
+        )
     return JSONResponse(
         ErrorBody(message="request validation failed", code="422").model_dump(),
         status_code=422,
@@ -142,6 +218,7 @@ async def _validation_error(request: Request, _: RequestValidationError) -> JSON
 async def _http_error(request: Request, exc: HTTPException) -> JSONResponse:
     if _is_dashscope(request):
         return _dashscope_error(
+            request,
             exc.status_code,
             _dashscope_error_code(exc.status_code),
             str(exc.detail),
@@ -151,9 +228,16 @@ async def _http_error(request: Request, exc: HTTPException) -> JSONResponse:
 
 
 @app.exception_handler(Exception)
-async def _unhandled(request: Request, _: Exception) -> JSONResponse:
+async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+    logger.error(
+        "request_id=%s unhandled error method=%s path=%s",
+        _request_id(request),
+        request.method,
+        request.url.path,
+        exc_info=exc,
+    )
     if _is_dashscope(request):
-        return _dashscope_error(500, "InternalError", "internal error")
+        return _dashscope_error(request, 500, "InternalError", "internal error")
     body = ErrorBody(message="internal error", type="internal_error", code="500")
     return JSONResponse(body.model_dump(), status_code=500)
 
@@ -195,7 +279,11 @@ def dashscope_generate(
     if job.status != "succeeded":
         raise _failed(job)
     base_url = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
-    return dashscope_response(job, public_base_url=base_url)
+    return dashscope_response(
+        job,
+        public_base_url=base_url,
+        request_id=_request_id(request),
+    )
 
 
 # ------------------------------------------------------------------ Qwen 原生路由
