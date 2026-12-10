@@ -10,7 +10,7 @@ import ipaddress
 import re
 import secrets
 import socket
-from typing import Annotated, Literal, Union
+from typing import Annotated, Literal, Optional, Union
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -283,7 +283,9 @@ def to_task(request: DashScopeRequest) -> Task:
     )
 
 
-def from_job(job, *, public_base_url: str = "") -> DashScopeResponse:
+def from_job(
+    job, *, public_base_url: str = "", request_id: Optional[str] = None
+) -> DashScopeResponse:
     base = public_base_url.rstrip("/")
     content = [
         DashScopeImage(image=f"{base}/files/{blob}" if base else f"/files/{blob}")
@@ -298,5 +300,5 @@ def from_job(job, *, public_base_url: str = "") -> DashScopeResponse:
             ]
         ),
         usage=DashScopeUsage(image_count=len(content)),
-        request_id=job.job_id or secrets.token_hex(16),
+        request_id=request_id or job.job_id or secrets.token_hex(16),
     )
